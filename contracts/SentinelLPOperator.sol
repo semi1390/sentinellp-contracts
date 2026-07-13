@@ -2,19 +2,24 @@
 pragma solidity ^0.8.20;
 
 // ============================================================
-// SentinelLP Operator Contract
+// SentinelLP Operator Contract v2
 //
 // Users register here to let SentinelLP monitor and rebalance
 // their Uniswap v3 LP positions autonomously.
 //
 // How it works:
-//   1. User calls register() — pays a small deposit
+//   1. User calls register() — FREE, no deposit required
 //   2. User calls setApprovalForAll on Uniswap Position Manager
 //      approving THIS contract as operator
-//   3. Our agent monitors their positions off-chain
+//   3. Our agent monitors their positions off-chain via KeeperHub
 //   4. When rebalance is needed, agent calls executeRebalance()
 //      through KeeperHub — tokens go back to USER's wallet
-//   5. A small fee is deducted from their deposit per rebalance
+//   5. A small ETH fee is collected at execution time
+//
+// Philosophy:
+//   - Free to join. Pay only when we rebalance.
+//   - Non-custodial. Tokens always return to your wallet.
+//   - KeeperHub handles execution, gas sponsorship, MEV protection.
 // ============================================================
 
 interface INonfungiblePositionManager {
@@ -83,11 +88,9 @@ contract SentinelLPOperator {
     address public agent;
     INonfungiblePositionManager public positionManager;
 
-    uint256 public minDeposit = 0.005 ether;
     uint256 public rebalanceFee = 0.0005 ether;
 
     mapping(address => bool) public registered;
-    mapping(address => uint256) public deposits;
     address[] public registeredUsers;
 
     struct RebalanceRecord {
@@ -102,11 +105,17 @@ contract SentinelLPOperator {
 
     // ---- Events ----
 
-    event UserRegistered(address indexed user, uint256 deposit);
+    event UserRegistered(address indexed user);
     event UserDeregistered(address indexed user);
-    event DepositAdded(address indexed user, uint256 amount);
-    event RebalanceExecuted(address indexed user, uint256 indexed tokenId, int24 newTickLower, int24 newTickUpper, uint256 feePaid);
+    event RebalanceExecuted(
+        address indexed user,
+        uint256 indexed tokenId,
+        int24 newTickLower,
+        int24 newTickUpper,
+        uint256 feePaid
+    );
     event AgentUpdated(address newAgent);
+    event FeeUpdated(uint256 newFee);
 
     // ---- Modifiers ----
 
@@ -132,38 +141,28 @@ contract SentinelLPOperator {
 
     /**
      * Register to have your LP positions monitored by SentinelLP.
-     * After calling this, call positionManager.setApprovalForAll(address(this), true)
+     * FREE — no deposit required.
+     *
+     * After calling this, call:
+     * positionManager.setApprovalForAll(address(this), true)
+     *
+     * Your tokens always return to YOUR wallet.
+     * You only pay rebalanceFee when we actually execute a rebalance.
      */
-    function register() external payable {
+    function register() external {
         require(!registered[msg.sender], "Already registered");
-        require(msg.value >= minDeposit, "Deposit too low");
-
         registered[msg.sender] = true;
-        deposits[msg.sender] += msg.value;
         registeredUsers.push(msg.sender);
-
-        emit UserRegistered(msg.sender, msg.value);
+        emit UserRegistered(msg.sender);
     }
 
     /**
-     * Add more ETH to your deposit.
-     */
-    function addDeposit() external payable {
-        require(registered[msg.sender], "Not registered");
-        require(msg.value > 0, "Zero deposit");
-        deposits[msg.sender] += msg.value;
-        emit DepositAdded(msg.sender, msg.value);
-    }
-
-    /**
-     * Deregister and withdraw remaining deposit.
+     * Deregister to stop monitoring.
+     * Also call: positionManager.setApprovalForAll(address(this), false)
      */
     function deregister() external {
         require(registered[msg.sender], "Not registered");
-
         registered[msg.sender] = false;
-        uint256 refund = deposits[msg.sender];
-        deposits[msg.sender] = 0;
 
         for (uint256 i = 0; i < registeredUsers.length; i++) {
             if (registeredUsers[i] == msg.sender) {
@@ -173,10 +172,6 @@ contract SentinelLPOperator {
             }
         }
 
-        if (refund > 0) {
-            payable(msg.sender).transfer(refund);
-        }
-
         emit UserDeregistered(msg.sender);
     }
 
@@ -184,7 +179,13 @@ contract SentinelLPOperator {
 
     /**
      * Execute a full rebalance for a user's LP position.
-     * Only callable by the agent (KeeperHub wallet).
+     * Only callable by the agent (KeeperHub Turnkey wallet).
+     *
+     * Executes atomically:
+     *   1. decreaseLiquidity — remove all liquidity from old range
+     *   2. collect — pull tokens to this contract temporarily
+     *   3. approve token0 + token1 for Position Manager
+     *   4. mint — open new position, tokens go directly to USER
      */
     function executeRebalance(
         uint256 tokenId,
@@ -192,21 +193,18 @@ contract SentinelLPOperator {
         int24 newTickLower,
         int24 newTickUpper,
         uint256 deadline
-    ) external onlyAgent {
+    ) external payable onlyAgent {
         address user = positionManager.ownerOf(tokenId);
         require(registered[user], "User not registered");
-        require(deposits[user] >= rebalanceFee, "Insufficient deposit");
         require(
             positionManager.isApprovedForAll(user, address(this)),
             "Operator not approved"
         );
 
-        // Deduct fee
-        deposits[user] -= rebalanceFee;
+        uint256 feePaid = msg.value;
 
-        // Get token addresses
         (,, address token0, address token1,,,,,,,,) = positionManager.positions(tokenId);
-        uint24 fee = _getPositionFee(tokenId);
+        uint24 poolFee = _getPositionFee(tokenId);
 
         // Step 1: Remove liquidity
         positionManager.decreaseLiquidity(
@@ -229,7 +227,7 @@ contract SentinelLPOperator {
             })
         );
 
-        // Step 3: Approve position manager
+        // Step 3: Approve Position Manager
         IERC20(token0).approve(address(positionManager), amount0);
         IERC20(token1).approve(address(positionManager), amount1);
 
@@ -238,7 +236,7 @@ contract SentinelLPOperator {
             INonfungiblePositionManager.MintParams({
                 token0: token0,
                 token1: token1,
-                fee: fee,
+                fee: poolFee,
                 tickLower: newTickLower,
                 tickUpper: newTickUpper,
                 amount0Desired: amount0,
@@ -256,20 +254,16 @@ contract SentinelLPOperator {
             timestamp: block.timestamp,
             newTickLower: newTickLower,
             newTickUpper: newTickUpper,
-            feePaid: rebalanceFee
+            feePaid: feePaid
         }));
 
-        emit RebalanceExecuted(user, tokenId, newTickLower, newTickUpper, rebalanceFee);
+        emit RebalanceExecuted(user, tokenId, newTickLower, newTickUpper, feePaid);
     }
 
     // ---- View Functions ----
 
     function getRegisteredUsers() external view returns (address[] memory) {
         return registeredUsers;
-    }
-
-    function getUserDeposit(address user) external view returns (uint256) {
-        return deposits[user];
     }
 
     function getRebalanceCount() external view returns (uint256) {
@@ -280,14 +274,15 @@ contract SentinelLPOperator {
         return positionManager.isApprovedForAll(user, address(this));
     }
 
+    function getRebalanceHistory(uint256 index) external view returns (RebalanceRecord memory) {
+        return rebalanceHistory[index];
+    }
+
     // ---- Owner Functions ----
 
     function setRebalanceFee(uint256 _fee) external onlyOwner {
         rebalanceFee = _fee;
-    }
-
-    function setMinDeposit(uint256 _minDeposit) external onlyOwner {
-        minDeposit = _minDeposit;
+        emit FeeUpdated(_fee);
     }
 
     function setAgent(address _agent) external onlyOwner {
@@ -297,13 +292,8 @@ contract SentinelLPOperator {
 
     function withdrawFees() external onlyOwner {
         uint256 balance = address(this).balance;
-        uint256 totalDeposits = 0;
-        for (uint256 i = 0; i < registeredUsers.length; i++) {
-            totalDeposits += deposits[registeredUsers[i]];
-        }
-        uint256 fees = balance - totalDeposits;
-        require(fees > 0, "No fees to withdraw");
-        payable(owner).transfer(fees);
+        require(balance > 0, "No fees to withdraw");
+        payable(owner).transfer(balance);
     }
 
     function _getPositionFee(uint256 tokenId) private view returns (uint24) {

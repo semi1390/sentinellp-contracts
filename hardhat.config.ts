@@ -15,13 +15,15 @@ export default defineConfig({
       viaIR: true,
     },
   },
-  networks: {
+ networks: {
     sepolia: {
       type: "http",
       url: process.env.ETH_RPC_URL ?? "",
       accounts: process.env.WALLET_PRIVATE_KEY
         ? [process.env.WALLET_PRIVATE_KEY]
         : [],
+      gas: 3000000,
+      gasPrice: 8000000000,
     },
   },
 });
