@@ -1,57 +1,43 @@
-# Sample Hardhat 3 Project (`mocha` and `ethers`)
+# SentinelLP Contracts
 
-This project showcases a Hardhat 3 project using `mocha` for tests and the `ethers` library for Ethereum interactions.
+Smart contracts for [SentinelLP](https://github.com/semi1390/sentinellp), an AI keeper that monitors Uniswap v3 liquidity positions and rebalances them when they drift out of range.
 
-To learn more about Hardhat 3, please visit the [Getting Started guide](https://hardhat.org/docs/getting-started#getting-started-with-hardhat-3). To share your feedback, join our [Hardhat 3](https://hardhat.org/hardhat3-telegram-group) Telegram group or [open an issue](https://github.com/NomicFoundation/hardhat/issues/new) in our GitHub issue tracker.
+Live app: https://sentinellp-app.vercel.app · Frontend: [sentinellp-app](https://github.com/semi1390/sentinellp-app) · Agent: [sentinellp](https://github.com/semi1390/sentinellp)
 
-## Project Overview
+## SentinelLPOperator
 
-This example project includes:
+`contracts/SentinelLPOperator.sol` lets users opt in to automated rebalancing without giving up custody.
 
-- A simple Hardhat configuration file.
-- Foundry-compatible Solidity unit tests.
-- TypeScript integration tests using `mocha` and ethers.js
-- Examples demonstrating how to connect to different types of networks, including locally simulating OP mainnet.
+1. The user calls `register()`. It's free; no deposit.
+2. The user approves the operator contract on Uniswap's position manager (`setApprovalForAll`).
+3. The SentinelLP agent watches positions off-chain. When one leaves its range and a rebalance is worth the gas, it calls `executeRebalance()` through KeeperHub.
+4. The contract runs `decreaseLiquidity → collect → mint` and the new position NFT goes straight back to the user's wallet. A small ETH fee is charged only when a rebalance happens.
 
-## Usage
+| Function | Who calls it | What it does |
+|---|---|---|
+| `register()` / `deregister()` | User | Opt in or out |
+| `executeRebalance(...)` | Agent | Close the old range and mint the new one for the user |
+| `getRegisteredUsers()`, `getRebalanceCount()`, `getRebalanceHistory(i)`, `isUserApproved(user)` | Anyone | Read state |
+| `setRebalanceFee`, `setAgent`, `withdrawFees` | Owner | Admin |
 
-### Running Tests
+Events: `UserRegistered`, `UserDeregistered`, `RebalanceExecuted`, `AgentUpdated`, `FeeUpdated`.
 
-To run all the tests in the project, execute the following command:
+### Deployments
 
-```shell
+| Network | Address |
+|---|---|
+| Ethereum mainnet | `0x2734C05486aEe0f40948a6565F66Ed3B20fE4015` |
+| Sepolia | `0xAa1f24C091c0A44EE4A8afF41a7653916399C59d` |
+
+## Development
+
+Built with Hardhat 3, `ethers` and Hardhat Ignition. `Counter.sol` and its tests are the Hardhat sample kept for reference.
+
+```bash
+npm install
 npx hardhat test
-```
-
-You can also selectively run the Solidity or `mocha` tests:
-
-```shell
-npx hardhat test solidity
-npx hardhat test mocha
-```
-
-### Make a deployment to Sepolia
-
-This project includes an example Ignition module to deploy the contract. You can deploy this module to a locally simulated chain or to Sepolia.
-
-To run the deployment to a local chain:
-
-```shell
-npx hardhat ignition deploy ignition/modules/Counter.ts
-```
-
-To run the deployment to Sepolia, you need an account with funds to send the transaction. The provided Hardhat configuration includes a Configuration Variable called `SEPOLIA_PRIVATE_KEY`, which you can use to set the private key of the account you want to use.
-
-You can set the `SEPOLIA_PRIVATE_KEY` variable using the `hardhat-keystore` plugin or by setting it as an environment variable.
-
-To set the `SEPOLIA_PRIVATE_KEY` config variable using `hardhat-keystore`:
-
-```shell
 npx hardhat keystore set SEPOLIA_PRIVATE_KEY
+npx hardhat ignition deploy --network sepolia ignition/modules/SentinelLP.ts
 ```
 
-After setting the variable, you can run the deployment with the Sepolia network:
-
-```shell
-npx hardhat ignition deploy --network sepolia ignition/modules/Counter.ts
-```
+`scripts/send-op-tx.ts` sends a test transaction to the deployed operator.
